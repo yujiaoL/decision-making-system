@@ -1,0 +1,644 @@
+import React, { useState, useMemo, useEffect } from 'react';
+import { Target, Filter, Sliders, CheckCircle2, Plus, Trash2, ArrowRight, Sparkles, Loader2, PlusCircle, AlertOctagon } from 'lucide-react';
+
+// 新增：用于本地自动缓存状态的自定义 Hook
+function useLocalStorage(key, initialValue) {
+  const [storedValue, setStoredValue] = useState(() => {
+    try {
+      const item = window.localStorage.getItem(key);
+      return item ? JSON.parse(item) : initialValue;
+    } catch (error) {
+      console.error(error);
+      return initialValue;
+    }
+  });
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(key, JSON.stringify(storedValue));
+    } catch (error) {
+      console.error(error);
+    }
+  }, [key, storedValue]);
+
+  return [storedValue, setStoredValue];
+}
+
+export default function App() {
+  const [currentStep, setCurrentStep] = useLocalStorage('decision_step', 1);
+  const [decisionContext, setDecisionContext] = useLocalStorage('decision_context', ''); 
+
+  // 1. 选项与锚点状态
+  const [options, setOptions] = useLocalStorage('decision_options', [
+    { id: '1', name: '天津 (锚点)', isAnchor: true },
+    { id: '2', name: '上海', isAnchor: false },
+    { id: '3', name: '成都', isAnchor: false },
+    { id: '4', name: '杭州', isAnchor: false },
+  ]);
+  const [newOption, setNewOption] = useState('');
+
+  // 2. 红线约束状态
+  const [redLines, setRedLines] = useLocalStorage('decision_redlines', [
+    { id: 'r1', text: '无双休/强制大小周' },
+    { id: 'r2', text: '租房成本超过薪资30%' }
+  ]);
+  const [newRedLine, setNewRedLine] = useState('');
+  const [eliminated, setEliminated] = useLocalStorage('decision_eliminated', {}); 
+
+  // 3. 维度与权重状态
+  const [dimensions, setDimensions] = useLocalStorage('decision_dimensions', [
+    { id: 'd1', name: '职业发展空间', weight: 9 },
+    { id: 'd2', name: '租房与生活成本', weight: 8 },
+    { id: 'd3', name: '气候与光照时长', weight: 7 },
+    { id: 'd4', name: '30分钟生活圈', weight: 6 },
+  ]);
+
+  // 4. 打分状态
+  const [scores, setScores] = useLocalStorage('decision_scores', {
+    'd1': { '1': 5, '2': 9, '3': 7, '4': 8 },
+    'd2': { '1': 8, '2': 3, '3': 7, '4': 5 },
+    'd3': { '1': 6, '2': 6, '3': 4, '4': 7 },
+    'd4': { '1': 7, '2': 9, '3': 8, '4': 7 },
+  });
+
+  // 5. AI 相关状态 (网络加载状态无需缓存)
+  const [isGeneratingRedLines, setIsGeneratingRedLines] = useState(false);
+  const [isGeneratingDims, setIsGeneratingDims] = useState(false);
+  const [isGeneratingReport, setIsGeneratingReport] = useState(false);
+  const [aiReport, setAiReport] = useState('');
+
+  const apiKey = ""; // 运行环境自动注入
+
+  // 核心 API 调用逻辑 (带指数退避)
+  const callGemini = async (prompt, expectJson = false) => {
+    const url = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-preview-09-2025:generateContent?key=${apiKey}`;
+    const payload = { contents: [{ parts: [{ text: prompt }] }] };
+    if (expectJson) {
+      payload.generationConfig = { responseMimeType: "application/json" };
+    }
+    let retries = 5;
+    let delay = 1000;
+    while (retries > 0) {
+      try {
+        const res = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
+        if (!res.ok) throw new Error(`HTTP error! status: ${res.status}`);
+        const data = await res.json();
+        return data.candidates[0].content.parts[0].text;
+      } catch (error) {
+        retries--;
+        if (retries === 0) throw error;
+        await new Promise(r => setTimeout(r, delay));
+        delay *= 2;
+      }
+    }
+  };
+
+  // 生成红线建议
+  const handleGenerateRedLines = async () => {
+    if (!decisionContext) {
+      alert("请在第一步填写您的决策目标");
+      return;
+    }
+    setIsGeneratingRedLines(true);
+    try {
+      const activeOptions = options.map(o => o.name).join('、');
+      const prompt = `我正在做的决策是：【${decisionContext}】。目前的备选项有：${activeOptions}。请运用风险控制与决策专家的视角，列出3-4条常用于此类决策的“一票否决”红线（即绝对不可接受的底线条件）。请仅返回一个有效的JSON字符串数组，不要其他废话，格式如：["通勤时间单程超过1.5小时", "核心产业严重单一"]。`;
+      
+      const response = await callGemini(prompt, true);
+      const newLinesArray = JSON.parse(response);
+      
+      const newLines = newLinesArray.map(text => ({
+        id: 'r' + Date.now().toString() + Math.random().toString(36).substr(2, 5),
+        text: text
+      }));
+      setRedLines(prev => [...prev, ...newLines]);
+    } catch (error) {
+      console.error("Failed to generate red lines:", error);
+    }
+    setIsGeneratingRedLines(false);
+  };
+
+  // 生成维度建议
+  const handleGenerateDimensions = async () => {
+    setIsGeneratingDims(true);
+    try {
+      const activeOptions = options.filter(o => !eliminated[o.id]).map(o => o.name).join('、');
+      const contextStr = decisionContext ? `决策目标是：【${decisionContext}】。` : '';
+      const prompt = `${contextStr}目前存留的备选项有：${activeOptions}。请推荐3到4个用于评估这些选项的核心量化维度。请只返回一个有效的JSON字符串数组，格式如：["行业发展潜力", "生活固定成本"]。`;
+      
+      const response = await callGemini(prompt, true);
+      const newDimsArray = JSON.parse(response);
+      
+      const newDims = newDimsArray.map(name => ({
+        id: 'd' + Date.now().toString() + Math.random().toString(36).substr(2, 5),
+        name: name,
+        weight: 5
+      }));
+      setDimensions(prev => [...prev, ...newDims]);
+    } catch (error) {
+      console.error("Failed to generate dimensions:", error);
+    }
+    setIsGeneratingDims(false);
+  };
+
+  // 生成决策报告
+  const handleGenerateReport = async () => {
+    setIsGeneratingReport(true);
+    try {
+      const topOption = finalResults.filter(r => !r.isEliminated)[0];
+      const dimensionsText = dimensions.map(d => `${d.name}(权重${d.weight})`).join(', ');
+      const scoresText = finalResults.filter(r => !r.isEliminated).map(r => `${r.name}: 匹配度${r.normalizedScore}`).join('\n');
+      const contextStr = decisionContext ? `我的核心决策目标是：${decisionContext}。\n` : '';
+      
+      const prompt = `${contextStr}各选项的最终得分如下：\n${scoresText}\n\n评估维度是：${dimensionsText}\n\n排名第一的最优解是：${topOption.name}。请用客观、专业的语气，用中文写一段决策复盘报告（约200字）。分析该最优解的核心优势，并指出雷达图中可能存在的短板，最后提出1-2个现实执行中的风险规避建议。`;
+      
+      const response = await callGemini(prompt, false);
+      setAiReport(response);
+    } catch (error) {
+      console.error("Failed to generate report:", error);
+      setAiReport("生成报告失败，请稍后重试。");
+    }
+    setIsGeneratingReport(false);
+  };
+
+  // 基础操作交互
+  const addOption = () => {
+    if (newOption.trim()) {
+      setOptions([...options, { id: Date.now().toString(), name: newOption, isAnchor: false }]);
+      setNewOption('');
+    }
+  };
+
+  const removeOption = (id) => {
+    setOptions(options.filter(o => o.id !== id));
+    const newEliminated = { ...eliminated };
+    delete newEliminated[id];
+    setEliminated(newEliminated);
+  };
+
+  const addRedLine = () => {
+    if (newRedLine.trim()) {
+      setRedLines([...redLines, { id: 'r' + Date.now().toString(), text: newRedLine }]);
+      setNewRedLine('');
+    }
+  };
+
+  const removeRedLine = (id) => {
+    setRedLines(redLines.filter(r => r.id !== id));
+  };
+
+  const handleEliminate = (optId, redLineText) => {
+    if (redLineText === '') {
+      const newEliminated = { ...eliminated };
+      delete newEliminated[optId];
+      setEliminated(newEliminated);
+    } else {
+      setEliminated({ ...eliminated, [optId]: redLineText });
+    }
+  };
+
+  const handleScoreChange = (dimId, optId, val) => {
+    setScores(prev => ({
+      ...prev, [dimId]: { ...(prev[dimId] || {}), [optId]: Number(val) }
+    }));
+  };
+
+  // 计算最终得分
+  const finalResults = useMemo(() => {
+    const maxPossibleScore = dimensions.reduce((acc, dim) => acc + dim.weight * 10, 0);
+    return options.map(opt => {
+      let totalScore = 0;
+      dimensions.forEach(dim => {
+        const score = (scores[dim.id] && scores[dim.id][opt.id]) || 0;
+        totalScore += score * dim.weight;
+      });
+      return {
+        ...opt,
+        totalScore,
+        normalizedScore: maxPossibleScore > 0 ? Math.round((totalScore / maxPossibleScore) * 100) : 0,
+        isEliminated: !!eliminated[opt.id],
+        eliminationReason: eliminated[opt.id] || null
+      };
+    }).sort((a, b) => {
+      if (a.isEliminated && !b.isEliminated) return 1;
+      if (!a.isEliminated && b.isEliminated) return -1;
+      return b.totalScore - a.totalScore;
+    });
+  }, [options, dimensions, scores, eliminated]);
+
+  // 原生 SVG 雷达图组件
+  const CustomRadarChart = ({ results, dimensions, scores }) => {
+    const validResults = results.filter(r => !r.isEliminated).slice(0, 3); // 只取前三名对比
+    if (validResults.length === 0 || dimensions.length < 3) return (
+      <div className="flex items-center justify-center h-64 bg-gray-50 rounded-xl text-gray-400 text-sm">
+        至少需要3个评估维度与1个有效选项来生成雷达图
+      </div>
+    );
+
+    const size = 300;
+    const center = size / 2;
+    const radius = size / 2 - 40;
+    const angleStep = (Math.PI * 2) / dimensions.length;
+    const colors = ['#8b5cf6', '#3b82f6', '#10b981']; // 选项颜色
+
+    // 计算多边形顶点
+    const getCoordinatesForValue = (value, index) => {
+      // value 0-10, 转换为半径比例
+      const r = (value / 10) * radius;
+      const angle = index * angleStep - Math.PI / 2;
+      return { x: center + r * Math.cos(angle), y: center + r * Math.sin(angle) };
+    };
+
+    return (
+      <div className="flex flex-col items-center">
+        <svg width={size} height={size} className="overflow-visible">
+          {/* 绘制背景网格 (5个圈) */}
+          {[2, 4, 6, 8, 10].map(level => {
+            const points = dimensions.map((_, i) => getCoordinatesForValue(level, i));
+            const pathData = points.map((p, i) => `${i === 0 ? 'M' : 'L'} ${p.x} ${p.y}`).join(' ') + ' Z';
+            return <path key={level} d={pathData} fill="none" stroke="#e5e7eb" strokeWidth="1" />;
+          })}
+          
+          {/* 绘制维度轴与标签 */}
+          {dimensions.map((dim, i) => {
+            const outerPoint = getCoordinatesForValue(11.5, i); // 标签位置稍远一点
+            const linePoint = getCoordinatesForValue(10, i);
+            return (
+              <g key={dim.id}>
+                <line x1={center} y1={center} x2={linePoint.x} y2={linePoint.y} stroke="#e5e7eb" strokeWidth="1" />
+                <text 
+                  x={outerPoint.x} y={outerPoint.y} 
+                  textAnchor="middle" dominantBaseline="middle"
+                  className="text-xs font-medium fill-gray-600"
+                >
+                  {dim.name}
+                </text>
+              </g>
+            );
+          })}
+
+          {/* 绘制数据多边形 */}
+          {validResults.map((opt, optIndex) => {
+            const points = dimensions.map((dim, i) => {
+              const val = (scores[dim.id] && scores[dim.id][opt.id]) || 0;
+              return getCoordinatesForValue(val, i);
+            });
+            const pathData = points.map((p, i) => `${i === 0 ? 'M' : 'L'} ${p.x} ${p.y}`).join(' ') + ' Z';
+            return (
+              <path 
+                key={opt.id} 
+                d={pathData} 
+                fill={colors[optIndex]} 
+                fillOpacity="0.15" 
+                stroke={colors[optIndex]} 
+                strokeWidth="2" 
+                className="transition-all duration-500 ease-in-out hover:fill-opacity-40 cursor-pointer"
+              />
+            );
+          })}
+        </svg>
+        
+        {/* 雷达图图例 */}
+        <div className="flex flex-wrap justify-center gap-4 mt-6">
+          {validResults.map((opt, idx) => (
+            <div key={opt.id} className="flex items-center text-sm">
+              <span className="w-3 h-3 rounded-full mr-2" style={{ backgroundColor: colors[idx] }}></span>
+              <span className="font-medium text-gray-700">{opt.name}</span>
+            </div>
+          ))}
+        </div>
+      </div>
+    );
+  };
+
+  const steps = [
+    { num: 1, title: '确立锚点', icon: Target },
+    { num: 2, title: '红线排除', icon: Filter },
+    { num: 3, title: '加权打分', icon: Sliders },
+    { num: 4, title: '漏斗结果', icon: CheckCircle2 },
+  ];
+
+  return (
+    <div className="min-h-screen bg-gray-50 text-gray-800 p-4 sm:p-8 font-sans">
+      <div className="max-w-5xl mx-auto space-y-8">
+        
+        <div className="text-center space-y-2">
+          <h1 className="text-3xl font-bold text-gray-900">决策棱镜 2.0</h1>
+          <p className="text-gray-500">引入约束满足与多属性效用分析的可视化系统</p>
+        </div>
+
+        {/* Stepper */}
+        <div className="flex items-center justify-between bg-white p-4 rounded-2xl shadow-sm border border-gray-100">
+          {steps.map((step, idx) => {
+            const Icon = step.icon;
+            const isActive = currentStep === step.num;
+            const isPast = currentStep > step.num;
+            return (
+              <React.Fragment key={step.num}>
+                <button 
+                  onClick={() => setCurrentStep(step.num)}
+                  className={`flex flex-col items-center space-y-2 w-1/4 transition-colors ${isActive ? 'text-purple-600' : isPast ? 'text-gray-600' : 'text-gray-300'}`}
+                >
+                  <div className={`p-3 rounded-full ${isActive ? 'bg-purple-50 border border-purple-200' : isPast ? 'bg-gray-50' : 'bg-transparent'}`}>
+                    <Icon size={24} />
+                  </div>
+                  <span className="text-sm font-medium hidden sm:block">{step.title}</span>
+                </button>
+                {idx < steps.length - 1 && <div className={`h-px w-full mx-2 ${isPast ? 'bg-gray-300' : 'bg-gray-100'}`} />}
+              </React.Fragment>
+            );
+          })}
+        </div>
+
+        <div className="bg-white rounded-2xl shadow-sm border border-gray-100 p-6 min-h-[450px]">
+          
+          {/* Step 1: 选项与锚点 */}
+          {currentStep === 1 && (
+            <div className="space-y-8 animation-fade-in">
+              <div className="bg-purple-50 p-5 rounded-xl border border-purple-100">
+                <h3 className="text-sm font-bold text-purple-900 mb-2 flex items-center">🎯 核心目标设定</h3>
+                <input 
+                  type="text" 
+                  value={decisionContext}
+                  onChange={(e) => setDecisionContext(e.target.value)}
+                  placeholder="例如：决定秋招去哪家公司 / 选择未来3年定居的城市"
+                  className="w-full px-4 py-2 bg-white border border-purple-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-purple-500"
+                />
+                <p className="text-xs text-purple-600 mt-2">清晰的背景陈述将帮助 AI 提供更精准的维度建议。</p>
+              </div>
+
+              <div>
+                <h2 className="text-xl font-semibold mb-1">罗列所有潜在选项</h2>
+                <p className="text-sm text-gray-500 mb-4">输入你面临的选项。标记一个作为“锚点”（如现状、保底项），作为参照物。</p>
+                <div className="flex space-x-2">
+                  <input 
+                    type="text" 
+                    value={newOption}
+                    onChange={(e) => setNewOption(e.target.value)}
+                    onKeyPress={(e) => e.key === 'Enter' && addOption()}
+                    placeholder="例如：深圳、外企Offer..."
+                    className="flex-1 px-4 py-2 border border-gray-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-purple-500"
+                  />
+                  <button onClick={addOption} className="px-5 py-2 bg-gray-900 text-white rounded-lg hover:bg-gray-800 flex items-center">
+                    <Plus size={18} className="mr-1" /> 添加
+                  </button>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                {options.map(opt => (
+                  <div key={opt.id} className={`flex items-center justify-between p-4 rounded-xl border ${opt.isAnchor ? 'border-purple-400 bg-purple-50' : 'border-gray-200'}`}>
+                    <span className="font-medium">{opt.name}</span>
+                    <div className="flex items-center space-x-3">
+                      {opt.isAnchor && <span className="text-xs text-purple-700 font-semibold bg-purple-100 px-2 py-1 rounded">基准锚点</span>}
+                      {!opt.isAnchor && (
+                        <button onClick={() => removeOption(opt.id)} className="text-gray-400 hover:text-red-500">
+                          <Trash2 size={18} />
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {/* Step 2: 红线排除 */}
+          {currentStep === 2 && (
+            <div className="space-y-8 animation-fade-in">
+               <div className="flex flex-col sm:flex-row justify-between items-start sm:items-center gap-4 border-b border-gray-100 pb-4">
+                <div>
+                  <h2 className="text-xl font-semibold mb-1">建立一票否决库</h2>
+                  <p className="text-sm text-gray-500">思考绝对不能接受的条件。触发红线的选项将被直接剔除。</p>
+                </div>
+                <button 
+                  onClick={handleGenerateRedLines}
+                  disabled={isGeneratingRedLines}
+                  className="flex items-center px-4 py-2 bg-gradient-to-r from-red-500 to-rose-600 text-white rounded-lg hover:from-red-600 hover:to-rose-700 disabled:opacity-70 text-sm whitespace-nowrap shadow-sm"
+                >
+                  {isGeneratingRedLines ? <Loader2 size={16} className="mr-2 animate-spin" /> : <AlertOctagon size={16} className="mr-2" />}
+                  {isGeneratingRedLines ? '风险盘点中...' : 'AI 扫描潜在红线'}
+                </button>
+              </div>
+
+              {/* 红线列表区 */}
+              <div className="bg-gray-50 p-5 rounded-xl border border-gray-200">
+                <h3 className="text-sm font-semibold text-gray-700 mb-3 flex items-center"><Filter size={16} className="mr-1.5"/> 当前生效的红线库</h3>
+                <div className="flex flex-wrap gap-2 mb-4">
+                  {redLines.map(line => (
+                    <div key={line.id} className="flex items-center bg-white border border-red-200 text-red-700 px-3 py-1.5 rounded-lg text-sm shadow-sm">
+                      <span>{line.text}</span>
+                      <button onClick={() => removeRedLine(line.id)} className="ml-2 text-red-300 hover:text-red-600"><Trash2 size={14} /></button>
+                    </div>
+                  ))}
+                </div>
+                <div className="flex space-x-2">
+                  <input 
+                    type="text" 
+                    value={newRedLine}
+                    onChange={(e) => setNewRedLine(e.target.value)}
+                    onKeyPress={(e) => e.key === 'Enter' && addRedLine()}
+                    placeholder="手动输入红线，如：通勤必须小于1小时"
+                    className="flex-1 px-3 py-1.5 text-sm border border-gray-200 rounded-md focus:outline-none focus:ring-1 focus:ring-red-500"
+                  />
+                  <button onClick={addRedLine} className="px-3 py-1.5 bg-white border border-gray-200 text-gray-700 rounded-md hover:bg-gray-100 text-sm">添加</button>
+                </div>
+              </div>
+
+              {/* 选项考核区 */}
+              <div className="space-y-3">
+                <h3 className="text-sm font-semibold text-gray-700 mb-2">排查选项</h3>
+                {options.map(opt => {
+                  if (opt.isAnchor) return null;
+                  const isEliminated = !!eliminated[opt.id];
+                  return (
+                    <div key={opt.id} className={`flex flex-col sm:flex-row sm:items-center justify-between p-4 rounded-xl border transition-all gap-3 ${isEliminated ? 'border-red-200 bg-red-50/50 opacity-80' : 'border-gray-200 bg-white'}`}>
+                      <span className={`font-medium ${isEliminated ? 'line-through text-red-400' : 'text-gray-800'}`}>{opt.name}</span>
+                      <select 
+                        value={eliminated[opt.id] || ''}
+                        onChange={(e) => handleEliminate(opt.id, e.target.value)}
+                        className={`text-sm rounded-lg border-gray-300 p-2 focus:ring-red-500 focus:border-red-500 ${isEliminated ? 'bg-red-50 text-red-700 font-medium' : 'bg-gray-50 text-gray-500'}`}
+                      >
+                        <option value="">✅ 符合所有条件 (保留)</option>
+                        <optgroup label="触犯以下红线予以淘汰：">
+                          {redLines.map(line => (
+                            <option key={line.id} value={line.text}>❌ {line.text}</option>
+                          ))}
+                        </optgroup>
+                      </select>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+
+          {/* Step 3: 维度加权打分 (保持原有逻辑，优化视觉) */}
+          {currentStep === 3 && (
+            <div className="space-y-6 animation-fade-in overflow-x-auto">
+              <div className="flex flex-col sm:flex-row justify-between items-start sm:items-center gap-4">
+                <div>
+                  <h2 className="text-xl font-semibold mb-1">构建多属性效用模型</h2>
+                  <p className="text-sm text-gray-500">配置量化维度、调整权重，并为未被淘汰的选项客观打分(0-10分)。</p>
+                </div>
+                <button 
+                  onClick={handleGenerateDimensions}
+                  disabled={isGeneratingDims}
+                  className="flex items-center px-4 py-2 bg-gradient-to-r from-purple-500 to-indigo-600 text-white rounded-lg hover:from-purple-600 hover:to-indigo-700 disabled:opacity-70 text-sm shadow-sm"
+                >
+                  {isGeneratingDims ? <Loader2 size={16} className="mr-2 animate-spin" /> : <Sparkles size={16} className="mr-2" />}
+                  {isGeneratingDims ? '测算维度中...' : 'AI 智能提取核心维度'}
+                </button>
+              </div>
+
+              {/* ... 此处省略与上版本相同的 Table 渲染代码以节省空间，核心不变 ... */}
+              <div className="min-w-[600px] border border-gray-100 rounded-xl overflow-hidden">
+                <table className="w-full text-left bg-white">
+                  <thead className="bg-gray-50">
+                    <tr>
+                      <th className="py-3 pl-4 border-b border-gray-200 w-1/3 text-sm text-gray-600">评估维度 & 权重</th>
+                      {options.filter(o => !eliminated[o.id]).map(opt => (
+                        <th key={opt.id} className="py-3 border-b border-gray-200 font-semibold text-center text-gray-800">
+                          {opt.name} {opt.isAnchor && '🎯'}
+                        </th>
+                      ))}
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-gray-100">
+                    {dimensions.map(dim => (
+                      <tr key={dim.id} className="hover:bg-purple-50/30 transition-colors">
+                        <td className="py-4 px-4">
+                          <div className="flex flex-col space-y-2">
+                            <span className="font-medium text-sm text-gray-800">{dim.name}</span>
+                            <div className="flex items-center space-x-2">
+                              <span className="text-xs text-gray-400">权重</span>
+                              <input 
+                                type="range" min="1" max="10" 
+                                value={dim.weight} 
+                                onChange={(e) => {
+                                  setDimensions(prev => prev.map(d => d.id === dim.id ? { ...d, weight: Number(e.target.value) } : d));
+                                }}
+                                className="w-24 accent-purple-600" 
+                              />
+                              <span className="text-xs font-bold text-purple-700">{dim.weight}</span>
+                            </div>
+                          </div>
+                        </td>
+                        {options.filter(o => !eliminated[o.id]).map(opt => (
+                          <td key={opt.id} className="py-4 px-2 text-center align-middle">
+                            <input 
+                              type="number" min="0" max="10" 
+                              className="w-16 px-2 py-1.5 text-center border border-gray-200 rounded-md focus:border-purple-500 focus:ring-1 focus:ring-purple-500 outline-none shadow-sm"
+                              value={scores[dim.id]?.[opt.id] || ''}
+                              onChange={(e) => handleScoreChange(dim.id, opt.id, e.target.value)}
+                            />
+                          </td>
+                        ))}
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          )}
+
+          {/* Step 4: 漏斗与可视化结果 */}
+          {currentStep === 4 && (
+            <div className="space-y-8 animation-fade-in">
+              <div className="text-center mb-8">
+                <h2 className="text-2xl font-bold text-gray-900 mb-2">全维决策视界</h2>
+                <p className="text-sm text-gray-500">综合权重算法与偏科分析，呈现最终最优解。</p>
+              </div>
+
+              <div className="grid grid-cols-1 lg:grid-cols-2 gap-8 items-start">
+                
+                {/* 左侧：多维雷达图 */}
+                <div className="bg-white p-6 rounded-2xl border border-gray-100 shadow-sm flex flex-col items-center justify-center min-h-[380px]">
+                  <h3 className="text-sm font-bold text-gray-800 mb-6 uppercase tracking-wider">Top 3 选项能力矩阵</h3>
+                  <CustomRadarChart results={finalResults} dimensions={dimensions} scores={scores} />
+                </div>
+
+                {/* 右侧：得分排名与 AI 报告 */}
+                <div className="space-y-4">
+                  <h3 className="text-sm font-bold text-gray-800 uppercase tracking-wider mb-2">量化匹配度排名</h3>
+                  {finalResults.map((result, index) => {
+                    if (result.isEliminated) return null;
+                    const isTop = index === 0;
+                    
+                    return (
+                      <div key={result.id} className={`p-4 rounded-xl border ${isTop ? 'border-purple-500 bg-purple-50/40 shadow-sm' : 'border-gray-200 bg-white'}`}>
+                        <div className="flex justify-between items-center mb-2">
+                          <div className="flex items-center space-x-2">
+                            <span className={`text-lg font-black ${isTop ? 'text-purple-700' : 'text-gray-700'}`}>
+                              #{index + 1} {result.name}
+                            </span>
+                          </div>
+                          <span className="text-xl font-bold text-gray-900">{result.normalizedScore}<span className="text-xs text-gray-500 font-normal ml-1">分</span></span>
+                        </div>
+                        <div className="w-full bg-gray-100 rounded-full h-1.5 overflow-hidden">
+                          <div className={`h-1.5 rounded-full ${isTop ? 'bg-purple-600' : 'bg-gray-400'}`} style={{ width: `${result.normalizedScore}%` }}></div>
+                        </div>
+                      </div>
+                    );
+                  })}
+
+                  <div className="pt-4 mt-2">
+                    <button 
+                      onClick={handleGenerateReport}
+                      disabled={isGeneratingReport}
+                      className="w-full flex justify-center items-center px-4 py-3 bg-gray-900 text-white rounded-xl hover:bg-gray-800 disabled:opacity-70 transition-colors font-medium shadow-md"
+                    >
+                      {isGeneratingReport ? <Loader2 size={18} className="mr-2 animate-spin" /> : <Sparkles size={18} className="mr-2" />}
+                      {isGeneratingReport ? '深度数据拆解中...' : '生成 AI 深度决策复盘报告'}
+                    </button>
+                    
+                    {aiReport && (
+                      <div className="mt-4 p-5 bg-white rounded-xl border border-purple-200 shadow-sm relative overflow-hidden">
+                        <div className="absolute top-0 left-0 w-1 h-full bg-gradient-to-b from-purple-500 to-indigo-500"></div>
+                        <p className="text-sm text-gray-700 whitespace-pre-wrap leading-relaxed">{aiReport}</p>
+                      </div>
+                    )}
+                  </div>
+                </div>
+              </div>
+
+              {/* 被淘汰项折叠展示 */}
+              {finalResults.some(r => r.isEliminated) && (
+                <div className="mt-8 pt-6 border-t border-gray-100">
+                  <h3 className="text-sm font-medium text-gray-400 mb-3 flex items-center"><Filter size={14} className="mr-1"/> 触碰红线已淘汰：</h3>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    {finalResults.filter(r => r.isEliminated).map(r => (
+                      <div key={r.id} className="px-4 py-3 bg-gray-50 border border-gray-200 rounded-lg text-sm flex justify-between items-center opacity-70">
+                        <span className="font-medium text-gray-600 line-through">{r.name}</span>
+                        <span className="text-xs text-red-500 bg-red-50 px-2 py-1 rounded truncate max-w-[60%]">
+                          淘汰原因: {r.eliminationReason}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+
+        {/* Footer Navigation */}
+        <div className="flex justify-between pt-2">
+          <button 
+            onClick={() => setCurrentStep(Math.max(1, currentStep - 1))}
+            className={`px-6 py-2.5 rounded-lg font-medium transition-colors ${currentStep === 1 ? 'invisible' : 'text-gray-600 hover:bg-gray-100'}`}
+          >
+            返回修改
+          </button>
+          <button 
+            onClick={() => setCurrentStep(Math.min(4, currentStep + 1))}
+            className={`px-6 py-2.5 rounded-lg font-medium flex items-center transition-all ${currentStep === 4 ? 'invisible' : 'bg-gray-900 text-white hover:bg-gray-800 shadow-md'}`}
+          >
+            下一步，构建模型 <ArrowRight size={18} className="ml-2" />
+          </button>
+        </div>
+
+      </div>
+    </div>
+  );
+}
